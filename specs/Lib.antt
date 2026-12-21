@@ -1,0 +1,5 @@
+from RattleGenerated.Prelude use Bool, true
+
+-- Argument parser termination marker for rattle-cli.
+abbrev pub parser_terminates : Bool
+parser_terminates = true

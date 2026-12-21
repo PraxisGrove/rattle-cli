@@ -1,0 +1,396 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-cli`: Declarative, zero-proc-macro CLI flag, option, subcommand, and help generator for Rattle.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::collections::BTreeMap;
+use std::string::String;
+use std::vec::Vec;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArgKind {
+    Flag,
+    Value,
+    MultiValue,
+}
+
+#[derive(Clone, Debug)]
+pub struct ArgSpec {
+    pub long: String,
+    pub short: Option<char>,
+    pub kind: ArgKind,
+    pub required: bool,
+    pub default_value: Option<String>,
+    pub description: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CliError {
+    HelpRequested(String),
+    UnknownOption(String),
+    MissingValue(String),
+    MissingRequired(String),
+    UnexpectedValueForFlag(String),
+    InvalidValue { option: String, value: String },
+}
+
+#[derive(Clone, Debug)]
+pub struct ParsedArgs {
+    pub subcommand: Option<(String, Box<ParsedArgs>)>,
+    flags: BTreeMap<String, bool>,
+    values: BTreeMap<String, Vec<String>>,
+    pub positionals: Vec<String>,
+}
+
+impl ParsedArgs {
+    pub fn get_bool(&self, long: &str) -> bool {
+        self.flags.get(long).copied().unwrap_or(false)
+    }
+
+    pub fn get_str(&self, long: &str) -> Option<&str> {
+        self.values.get(long)?.last().map(|s| s.as_str())
+    }
+
+    pub fn get_many(&self, long: &str) -> &[String] {
+        self.values
+            .get(long)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
+    }
+
+    pub fn get_u64(&self, long: &str) -> Result<Option<u64>, CliError> {
+        let Some(raw) = self.get_str(long) else {
+            return Ok(None);
+        };
+        raw.parse::<u64>()
+            .map(Some)
+            .map_err(|_| CliError::InvalidValue {
+                option: String::from(long),
+                value: String::from(raw),
+            })
+    }
+
+    pub fn get_u16(&self, long: &str) -> Result<Option<u16>, CliError> {
+        let Some(raw) = self.get_str(long) else {
+            return Ok(None);
+        };
+        raw.parse::<u16>()
+            .map(Some)
+            .map_err(|_| CliError::InvalidValue {
+                option: String::from(long),
+                value: String::from(raw),
+            })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct CommandSpec {
+    pub name: String,
+    pub about: String,
+    args: Vec<ArgSpec>,
+    subcommands: Vec<CommandSpec>,
+}
+
+impl CommandSpec {
+    pub fn new(name: &str, about: &str) -> CommandSpec {
+        CommandSpec {
+            name: String::from(name),
+            about: String::from(about),
+            args: Vec::new(),
+            subcommands: Vec::new(),
+        }
+    }
+
+    pub fn flag(mut self, long: &str, short: Option<char>, desc: &str) -> CommandSpec {
+        self.args.push(ArgSpec {
+            long: String::from(long),
+            short,
+            kind: ArgKind::Flag,
+            required: false,
+            default_value: None,
+            description: String::from(desc),
+        });
+        self
+    }
+
+    pub fn option(
+        mut self,
+        long: &str,
+        short: Option<char>,
+        default_val: Option<&str>,
+        required: bool,
+        desc: &str,
+    ) -> CommandSpec {
+        self.args.push(ArgSpec {
+            long: String::from(long),
+            short,
+            kind: ArgKind::Value,
+            required,
+            default_value: default_val.map(String::from),
+            description: String::from(desc),
+        });
+        self
+    }
+
+    pub fn multi_option(
+        mut self,
+        long: &str,
+        short: Option<char>,
+        desc: &str,
+    ) -> CommandSpec {
+        self.args.push(ArgSpec {
+            long: String::from(long),
+            short,
+            kind: ArgKind::MultiValue,
+            required: false,
+            default_value: None,
+            description: String::from(desc),
+        });
+        self
+    }
+
+    pub fn subcommand(mut self, sub: CommandSpec) -> CommandSpec {
+        self.subcommands.push(sub);
+        self
+    }
+
+    pub fn render_help(&self) -> String {
+        let mut out = format!("{} - {}\n\nUsage:\n  {} [OPTIONS]", self.name, self.about, self.name);
+        if !self.subcommands.is_empty() {
+            out.push_str(" [COMMAND]");
+        }
+        out.push_str("\n\nOptions:\n  -h, --help                 Print help information\n");
+        for a in &self.args {
+            let short_part = match a.short {
+                Some(c) => format!("-{}, ", c),
+                None => String::from("    "),
+            };
+            let val_hint = match a.kind {
+                ArgKind::Flag => "",
+                ArgKind::Value | ArgKind::MultiValue => " <VAL>",
+            };
+            let flag_col = format!("  {}--{}{}", short_part, a.long, val_hint);
+            let pad = if flag_col.len() < 29 {
+                " ".repeat(29 - flag_col.len())
+            } else {
+                String::from(" ")
+            };
+            out.push_str(&flag_col);
+            out.push_str(&pad);
+            out.push_str(&a.description);
+            if let Some(def) = &a.default_value {
+                out.push_str(&format!(" [default: {}]", def));
+            }
+            out.push('\n');
+        }
+        if !self.subcommands.is_empty() {
+            out.push_str("\nCommands:\n");
+            for sub in &self.subcommands {
+                out.push_str(&format!("  {:<24} {}\n", sub.name, sub.about));
+            }
+        }
+        out
+    }
+
+    pub fn parse_env(&self) -> Result<ParsedArgs, CliError> {
+        let collected: Vec<String> = std::env::args().skip(1).collect();
+        let refs: Vec<&str> = collected.iter().map(|s| s.as_str()).collect();
+        self.parse_slice(&refs)
+    }
+
+    pub fn parse_slice(&self, tokens: &[&str]) -> Result<ParsedArgs, CliError> {
+        let mut flags = BTreeMap::new();
+        let mut values: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut positionals = Vec::new();
+
+        for a in &self.args {
+            if a.kind == ArgKind::Flag {
+                flags.insert(a.long.clone(), false);
+            } else if let Some(def) = &a.default_value {
+                values.insert(a.long.clone(), vec![def.clone()]);
+            }
+        }
+
+        let mut i = 0;
+        let mut passthrough = false;
+        while i < tokens.len() {
+            let tok = tokens[i];
+            if passthrough {
+                positionals.push(String::from(tok));
+                i += 1;
+                continue;
+            }
+            if tok == "--" {
+                passthrough = true;
+                i += 1;
+                continue;
+            }
+            if tok == "-h" || tok == "--help" {
+                return Err(CliError::HelpRequested(self.render_help()));
+            }
+
+            if positionals.is_empty() && !tok.starts_with('-') {
+                if let Some(sub) = self.subcommands.iter().find(|s| s.name == tok) {
+                    let sub_parsed = sub.parse_slice(&tokens[i + 1..])?;
+                    return self.finalize(
+                        flags,
+                        values,
+                        positionals,
+                        Some((sub.name.clone(), Box::new(sub_parsed))),
+                    );
+                }
+            }
+
+            if let Some(long_rest) = tok.strip_prefix("--") {
+                let (name, inline_val) = match long_rest.split_once('=') {
+                    Some((k, v)) => (k, Some(v)),
+                    None => (long_rest, None),
+                };
+                let spec = self
+                    .args
+                    .iter()
+                    .find(|a| a.long == name)
+                    .ok_or_else(|| CliError::UnknownOption(format!("--{}", name)))?;
+
+                match spec.kind {
+                    ArgKind::Flag => {
+                        if inline_val.is_some() {
+                            return Err(CliError::UnexpectedValueForFlag(format!("--{}", name)));
+                        }
+                        flags.insert(spec.long.clone(), true);
+                    }
+                    ArgKind::Value | ArgKind::MultiValue => {
+                        let val = if let Some(v) = inline_val {
+                            v
+                        } else {
+                            i += 1;
+                            *tokens
+                                .get(i)
+                                .ok_or_else(|| CliError::MissingValue(format!("--{}", name)))?
+                        };
+                        record_val(&mut values, spec, val);
+                    }
+                }
+                i += 1;
+                continue;
+            }
+
+            if let Some(shorts) = tok.strip_prefix('-') {
+                if shorts.is_empty() {
+                    positionals.push(String::from("-"));
+                    i += 1;
+                    continue;
+                }
+                let chars: Vec<char> = shorts.chars().collect();
+                let mut c_idx = 0;
+                while c_idx < chars.len() {
+                    let ch = chars[c_idx];
+                    let spec = self
+                        .args
+                        .iter()
+                        .find(|a| a.short == Some(ch))
+                        .ok_or_else(|| CliError::UnknownOption(format!("-{}", ch)))?;
+                    match spec.kind {
+                        ArgKind::Flag => {
+                            flags.insert(spec.long.clone(), true);
+                            c_idx += 1;
+                        }
+                        ArgKind::Value | ArgKind::MultiValue => {
+                            if c_idx + 1 < chars.len() {
+                                let attached: String = chars[c_idx + 1..].iter().collect();
+                                record_val(&mut values, spec, &attached);
+                            } else {
+                                i += 1;
+                                let next = *tokens
+                                    .get(i)
+                                    .ok_or_else(|| CliError::MissingValue(format!("-{}", ch)))?;
+                                record_val(&mut values, spec, next);
+                            }
+                            break;
+                        }
+                    }
+                }
+                i += 1;
+                continue;
+            }
+
+            positionals.push(String::from(tok));
+            i += 1;
+        }
+
+        self.finalize(flags, values, positionals, None)
+    }
+
+    fn finalize(
+        &self,
+        flags: BTreeMap<String, bool>,
+        values: BTreeMap<String, Vec<String>>,
+        positionals: Vec<String>,
+        subcommand: Option<(String, Box<ParsedArgs>)>,
+    ) -> Result<ParsedArgs, CliError> {
+        for a in &self.args {
+            if a.required && !values.contains_key(&a.long) {
+                return Err(CliError::MissingRequired(format!("--{}", a.long)));
+            }
+        }
+        Ok(ParsedArgs {
+            subcommand,
+            flags,
+            values,
+            positionals,
+        })
+    }
+}
+
+fn record_val(values: &mut BTreeMap<String, Vec<String>>, spec: &ArgSpec, val: &str) {
+    match spec.kind {
+        ArgKind::Value => {
+            values.insert(spec.long.clone(), vec![String::from(val)]);
+        }
+        ArgKind::MultiValue => {
+            let entry = values.entry(spec.long.clone()).or_default();
+            entry.push(String::from(val));
+        }
+        ArgKind::Flag => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CommandSpec;
+
+    #[test]
+    fn cli_flags_options_defaults_and_subcommands() {
+        let app = CommandSpec::new("exchange_server", "Pure Rattle Model Exchange")
+            .flag("verbose", Some('v'), "Enable verbose output")
+            .option("config", Some('c'), Some("exchange.toml"), false, "Config path")
+            .subcommand(
+                CommandSpec::new("serve", "Start HTTP/WS gateway")
+                    .option("port", Some('p'), Some("8080"), false, "Listen port")
+                    .multi_option("peer", None, "Upstream seed peer"),
+            );
+
+        let parsed = app
+            .parse_slice(&[
+                "-v",
+                "--config=prod.toml",
+                "serve",
+                "-p",
+                "9090",
+                "--peer",
+                "10.0.0.1",
+                "--peer=10.0.0.2",
+            ])
+            .unwrap();
+
+        assert!(parsed.get_bool("verbose"));
+        assert_eq!(parsed.get_str("config"), Some("prod.toml"));
+
+        let (sub_name, sub_args) = parsed.subcommand.as_ref().unwrap();
+        assert_eq!(sub_name, "serve");
+        assert_eq!(sub_args.get_u16("port").unwrap(), Some(9090));
+        assert_eq!(sub_args.get_many("peer"), &["10.0.0.1", "10.0.0.2"]);
+    }
+}
